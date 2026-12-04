@@ -439,6 +439,133 @@ test("Google Translate fallback works when YouTube native tlang=my fails or goog
   assert.match(out.body, /Second line\nဒုတိယစာကြောင်း/);
 });
 
+test("Mobile iOS HTTP 429 HTML recovery returns status 200 XML, strips H2 headers, uses sw.js cookies, client=it, and caches translations", async () => {
+  const html429 =
+    '<html><head><title>Sorry...</title></head><body><h1>We\'re sorry...</h1></body></html>';
+  const mobileOrigXml = `<?xml version="1.0" encoding="utf-8" ?>
+<timedtext format="3">
+  <head><wp id="1" ap="6" rc="2"/></head>
+  <body>
+    <p t="500" d="1500" w="1" p="1"><s>Nvidia makes</s> <s>fast chips</s></p>
+  </body>
+</timedtext>`;
+
+  const store = makeMemoryStore();
+  let swCalls = 0;
+  let clientItCalls = 0;
+  let capturedOrigHeaders = null;
+
+  const mockHttp = async (req) => {
+    if (req.url === "https://www.youtube.com/sw.js") {
+      swCalls++;
+      return {
+        status: 200,
+        headers: {
+          "Set-Cookie":
+            "YSC=abc123; Path=/; HttpOnly, VISITOR_INFO1_LIVE=xyz789; Expires=Wed, 01 Jan 2031 00:00:00 GMT; Path=/, VISITOR_PRIVACY_METADATA=CgJVUw; Path=/, __Secure-ROLLOUT_TOKEN=tok1; Path=/",
+        },
+        body: "// sw",
+      };
+    }
+    if (req.url.includes("www.youtube.com/api/timedtext")) {
+      capturedOrigHeaders = req.headers;
+      if (!req.headers.Cookie || !req.headers.Cookie.includes("YSC=abc123")) {
+        return { status: 429, headers: { "Content-Type": "text/html" }, body: html429 };
+      }
+      return { status: 200, headers: { "Content-Type": "text/xml" }, body: mobileOrigXml };
+    }
+    if (req.url.includes("translate.google.com/translate_a/single") && req.url.includes("client=it")) {
+      clientItCalls++;
+      return {
+        status: 200,
+        body: JSON.stringify({
+          sentences: [{ trans: "Nvidia က မြန်ဆန်တဲ့ ချစ်ပ်တွေ ထုတ်လုပ်ပါတယ်", orig: "Nvidia makes fast chips" }],
+        }),
+      };
+    }
+    throw new Error("Unexpected URL: " + req.url);
+  };
+
+  const out = await timedtextDual.handleResponse(
+    {
+      url: "https://www.youtube.com/api/timedtext?v=mob429&lang=en&variant=gemini&tlang=my&format=srv3",
+      headers: {
+        ":authority": "www.youtube.com",
+        Host: "www.youtube.com",
+        "Content-Length": "0",
+        "User-Agent": "com.google.ios.youtube/21.47.6",
+      },
+    },
+    {
+      status: 429,
+      headers: {
+        "content-type": "text/html; charset=UTF-8",
+        "content-length": "1103",
+        "content-encoding": "gzip",
+      },
+      body: html429,
+    },
+    { subtitleMode: "dual_orig_top", translationMode: "hybrid", autoMyanmar: true },
+    { store, httpGet: mockHttp }
+  );
+
+  assert.equal(swCalls, 1);
+  assert.equal(clientItCalls, 1);
+  assert.equal(capturedOrigHeaders[":authority"], undefined);
+  assert.equal(capturedOrigHeaders.Host, undefined);
+  assert.equal(capturedOrigHeaders["Content-Length"], undefined);
+  assert.equal(out.status, 200);
+  assert.equal(out.headers["Content-Type"], "text/xml; charset=utf-8");
+  assert.equal(out.headers["content-length"], undefined);
+  assert.equal(out.headers["content-encoding"], undefined);
+  assert.match(out.body, /<p t="500" d="1500" w="1" p="1">Nvidia makes fast chips\nNvidia က/);
+
+  // Retry storm for the same video must reuse cached translation with 0 new translate calls
+  const outRetry = await timedtextDual.handleResponse(
+    {
+      url: "https://www.youtube.com/api/timedtext?v=mob429&lang=en&variant=gemini&tlang=my&format=srv3",
+      headers: { "User-Agent": "com.google.ios.youtube/21.47.6" },
+    },
+    { status: 429, headers: { "Content-Type": "text/html" }, body: html429 },
+    { subtitleMode: "dual_orig_top", translationMode: "hybrid", autoMyanmar: true },
+    { store, httpGet: mockHttp }
+  );
+  assert.equal(clientItCalls, 1);
+  assert.equal(outRetry.status, 200);
+  assert.match(outRetry.body, /Nvidia က မြန်ဆန်တဲ့ ချစ်ပ်တွေ ထုတ်လုပ်ပါတယ်/);
+});
+
+test("Native lang=my track composes DualSub when cached origUrl exists", async () => {
+  const store = makeMemoryStore();
+  store.write(
+    JSON.stringify({
+      nat1: { origLang: "en", origUrl: "https://www.youtube.com/api/timedtext?v=nat1&lang=en&sig=xyz", ts: Date.now() },
+    }),
+    "@sithu015.loon_extra.yt_sub_cache"
+  );
+
+  const myXml = '<?xml version="1.0"?><timedtext format="3"><body><p t="1000" d="1000">မင်္ဂလာပါ</p></body></timedtext>';
+  const enXml = '<?xml version="1.0"?><timedtext format="3"><body><p t="1000" d="1000">Hello</p></body></timedtext>';
+
+  let fetchedOrig = "";
+  const out = await timedtextDual.handleResponse(
+    { url: "https://www.youtube.com/api/timedtext?v=nat1&lang=my&variant=gemini&format=srv3", headers: {} },
+    { status: 200, headers: { "Content-Type": "text/xml" }, body: myXml },
+    { subtitleMode: "dual_orig_top", translationMode: "hybrid", autoMyanmar: true },
+    {
+      store,
+      httpGet: async (req) => {
+        fetchedOrig = req.url;
+        return { status: 200, headers: { "Content-Type": "text/xml" }, body: enXml };
+      },
+    }
+  );
+
+  assert.equal(fetchedOrig, "https://www.youtube.com/api/timedtext?v=nat1&lang=en&sig=xyz&format=srv3");
+  assert.equal(out.status, 200);
+  assert.match(out.body, /Hello\nမင်္ဂလာပါ/);
+});
+
 const geoLoc = require("../../scripts/loon/geo-location.js");
 const mediaChecker = require("../../scripts/loon/media-checker.js");
 const nodeLinkCheck = require("../../scripts/loon/node-link-check.js");

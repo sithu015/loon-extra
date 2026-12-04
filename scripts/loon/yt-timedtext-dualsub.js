@@ -11,10 +11,21 @@
 
   const MY_CODE = "my";
   const CACHE_KEY = "@sithu015.loon_extra.yt_sub_cache";
+  const TRANS_CACHE_KEY = "@sithu015.loon_extra.yt_trans_cache";
+  const COOKIE_CACHE_KEY = "@sithu015.loon_extra.yt_web_cookies";
   const MAX_CACHE_ENTRIES = 50;
-  const MAX_BATCH_ENCODED_LEN = 1400;
+  const MAX_TRANS_VIDEOS = 8;
+  const MAX_TRANS_CUES_PER_VIDEO = 600;
+  const MAX_BATCH_ENCODED_LEN = 2600;
+  const MAX_BATCH_LINES = 60;
+  const TRANSLATE_CONCURRENCY = 4;
+  const HTTP_TIMEOUT_MS = 8000;
+  const SCRIPT_DEADLINE_MS = 26000;
   const ALIGN_TOLERANCE_MS = 350;
   const INTERNAL_HEADER = "X-YTMy-Raw";
+  const DESKTOP_UA =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+  const TRANSLATE_IOS_UA = "GoogleTranslate/6.29.59279 (iPhone; iOS 15.4; en; iPhone14,2)";
 
   // --- Query String Helpers (Preserve Signed Tokens Verbatim) ---
 
@@ -125,6 +136,63 @@
     return cache[videoId] || null;
   }
 
+  function loadTransCache(store, videoId) {
+    if (!videoId) return {};
+    try {
+      const raw = store.read(TRANS_CACHE_KEY);
+      if (!raw) return {};
+      const all = JSON.parse(raw);
+      const entry = all && typeof all === "object" && !Array.isArray(all) ? all[videoId] : null;
+      return entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {};
+    } catch (_e) {
+      return {};
+    }
+  }
+
+  function saveTransCache(store, videoId, mapEntries) {
+    if (!videoId || !mapEntries || mapEntries.size === 0) return;
+    try {
+      const raw = store.read(TRANS_CACHE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      const all = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      const existing = all[videoId] && typeof all[videoId] === "object" ? all[videoId] : {};
+      const merged = Object.assign({}, existing);
+      let count = Object.keys(merged).length;
+      for (const [k, v] of mapEntries.entries()) {
+        if (k && v && v !== k) {
+          if (!Object.prototype.hasOwnProperty.call(merged, k)) {
+            if (count >= MAX_TRANS_CUES_PER_VIDEO) continue;
+            count++;
+          }
+          merged[k] = v;
+        }
+      }
+      delete all[videoId];
+      all[videoId] = merged;
+      const keys = Object.keys(all);
+      if (keys.length > MAX_TRANS_VIDEOS) {
+        for (let i = 0; i < keys.length - MAX_TRANS_VIDEOS; i++) delete all[keys[i]];
+      }
+      store.write(JSON.stringify(all), TRANS_CACHE_KEY);
+    } catch (_e) {
+      // Ignore storage write quota errors cleanly
+    }
+  }
+
+  function readCachedWebCookies(store) {
+    try {
+      const raw = store.read(COOKIE_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.cookie && (!parsed.expires || parsed.expires > Date.now())) {
+        return String(parsed.cookie);
+      }
+    } catch (_e) {
+      // Ignore invalid cookie cache
+    }
+    return null;
+  }
+
   // --- XML / Entity Helpers ---
 
   function decodeXmlEntities(str) {
@@ -155,23 +223,72 @@
   }
 
   function detectFormat(urlStr, headers, body) {
-    const fmt = (getQueryParam(urlStr, "fmt") || "").toLowerCase();
+    const trimmed = String(body || "").trimStart();
+    if (/^(?:<!doctype\s+html|<html\b)/i.test(trimmed)) return "html";
+
+    const fmt = (getQueryParam(urlStr, "fmt") || getQueryParam(urlStr, "format") || "").toLowerCase();
     if (fmt === "json3" || fmt === "srv3" || fmt === "vtt" || fmt === "srv1") return fmt;
 
     const ct = getHeaderCI(headers, "content-type") || "";
     const lowerCt = ct.toLowerCase();
+    if (lowerCt.includes("html")) return "html";
     if (lowerCt.includes("json")) return "json3";
     if (lowerCt.includes("vtt")) return "vtt";
     if (lowerCt.includes("xml")) {
       return String(body || "").includes("<transcript") ? "srv1" : "srv3";
     }
 
-    const trimmed = String(body || "").trimStart();
     if (trimmed.startsWith("{")) return "json3";
     if (trimmed.startsWith("WEBVTT")) return "vtt";
     if (trimmed.includes("<transcript")) return "srv1";
     if (trimmed.startsWith("<")) return "srv3";
     return "unknown";
+  }
+
+  const STRIP_CLIENT_HEADERS = new Set([
+    "accept-encoding",
+    "host",
+    "content-length",
+    "connection",
+    "proxy-connection",
+    INTERNAL_HEADER.toLowerCase(),
+  ]);
+
+  function sanitizeRequestHeaders(headers) {
+    const out = {};
+    if (!headers || typeof headers !== "object") return out;
+    for (const k of Object.keys(headers)) {
+      const lower = k.toLowerCase();
+      if (lower.startsWith(":") || STRIP_CLIENT_HEADERS.has(lower)) continue;
+      out[k] = headers[k];
+    }
+    return out;
+  }
+
+  function buildSubtitleResponse(origHeaders, format, body) {
+    const headers = {};
+    if (origHeaders && typeof origHeaders === "object") {
+      for (const k of Object.keys(origHeaders)) {
+        const lower = k.toLowerCase();
+        if (
+          lower === "content-encoding" ||
+          lower === "content-length" ||
+          lower === "transfer-encoding" ||
+          lower === "content-type"
+        ) {
+          continue;
+        }
+        headers[k] = origHeaders[k];
+      }
+    }
+    const ctMap = {
+      srv3: "text/xml; charset=utf-8",
+      srv1: "text/xml; charset=utf-8",
+      json3: "application/json; charset=utf-8",
+      vtt: "text/vtt; charset=utf-8",
+    };
+    headers["Content-Type"] = ctMap[format] || "text/xml; charset=utf-8";
+    return { status: 200, headers, body };
   }
 
   function getHeaderCI(headers, name) {
@@ -202,7 +319,17 @@
       .trim();
   }
 
+  function stripSrv3Attr(attrStr, name) {
+    const re = new RegExp("(^|\\s)" + name + "\\s*=\\s*([\"'])[\\s\\S]*?\\2", "gi");
+    return String(attrStr || "").replace(re, "").trim();
+  }
+
   function parseSrv3Xml(xmlStr) {
+    const trimmed = String(xmlStr || "").trimStart();
+    if (/^(?:<!doctype\s+html|<html\b)/i.test(trimmed)) {
+      return { format: "srv3", head: "", cues: [] };
+    }
+
     const headMatch = /<head\b[^>]*>([\s\S]*?)<\/head>/i.exec(xmlStr);
     let head = headMatch ? headMatch[0] : "";
     if (head) {
@@ -223,26 +350,18 @@
       const startMs = tStr !== null ? parseInt(tStr, 10) : 0;
       const durMs = dStr !== null ? parseInt(dStr, 10) : 0;
 
-      let text = "";
-      const segs = [];
-      const sRe = /<s\b[^>]*>([\s\S]*?)<\/s>/gi;
-      let sm;
-      while ((sm = sRe.exec(inner)) !== null) {
-        segs.push(decodeXmlEntities(sm[1]));
-      }
-      if (segs.length > 0) {
-        text = segs.join("");
-      } else {
-        text = decodeXmlEntities(inner.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""));
-      }
-      text = text.replace(/\r\n/g, "\n").trim();
+      // Preserve spacing both inside <s> segments and between <s> elements
+      const stripped = inner.replace(/<br\s*\/?>/gi, "\n").replace(/<\/?[^>]+>/g, "");
+      const text = decodeXmlEntities(stripped).replace(/\r\n/g, "\n").trim();
       if (!text) continue;
 
+      const extraAttrs = stripSrv3Attr(stripSrv3Attr(attrs, "t"), "d");
       cues.push({
         startMs: Number.isFinite(startMs) ? startMs : 0,
         endMs: (Number.isFinite(startMs) ? startMs : 0) + (Number.isFinite(durMs) ? durMs : 0),
         durMs: Number.isFinite(durMs) ? durMs : 0,
         w: getAttr(attrs, "w"),
+        extraAttrs,
         text,
       });
     }
@@ -257,7 +376,11 @@
     for (let i = 0; i < cues.length; i++) {
       const c = cues[i];
       let attrStr = `t="${c.startMs}" d="${Math.max(0, c.durMs)}"`;
-      if (c.w !== null && c.w !== undefined && c.w !== "") attrStr += ` w="${escapeXmlText(c.w)}"`;
+      if (c.extraAttrs) {
+        attrStr += " " + c.extraAttrs;
+      } else if (c.w !== null && c.w !== undefined && c.w !== "") {
+        attrStr += ` w="${escapeXmlText(c.w)}"`;
+      }
       lines.push(`    <p ${attrStr}>${escapeXmlText(c.text)}</p>`);
     }
     lines.push("  </body>");
@@ -478,8 +601,16 @@
 
   function parseGoogleTranslateResponse(bodyStr) {
     const data = JSON.parse(bodyStr);
-    if (Array.isArray(data) && Array.isArray(data[0])) {
-      return data[0].map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : "")).join("");
+    if (Array.isArray(data)) {
+      if (Array.isArray(data[0])) {
+        if (typeof data[0][0] === "string") {
+          return data[0][0];
+        }
+        return data[0].map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : "")).join("");
+      }
+      if (typeof data[0] === "string") {
+        return data[0];
+      }
     }
     if (data && Array.isArray(data.sentences)) {
       return data.sentences.map((s) => (s && typeof s.trans === "string" ? s.trans : "")).join("");
@@ -487,31 +618,80 @@
     throw new Error("Unexpected Google Translate payload");
   }
 
+  function buildTranslateRequests(q, sl) {
+    const encSl = encodeURIComponent(sl);
+    const encQ = encodeURIComponent(q);
+    return [
+      {
+        url:
+          "https://translate.google.com/translate_a/single?client=it&dt=t&dj=1&hl=en&ie=UTF-8&oe=UTF-8&sl=" +
+          encSl +
+          "&tl=" +
+          MY_CODE +
+          "&q=" +
+          encQ,
+        timeout: HTTP_TIMEOUT_MS,
+        headers: {
+          Accept: "*/*",
+          "User-Agent": TRANSLATE_IOS_UA,
+        },
+      },
+      {
+        url:
+          "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=" +
+          encSl +
+          "&tl=" +
+          MY_CODE +
+          "&q=" +
+          encQ,
+        timeout: HTTP_TIMEOUT_MS,
+        headers: {
+          Accept: "*/*",
+          Referer: "https://translate.google.com/",
+          "User-Agent": DESKTOP_UA,
+        },
+      },
+      {
+        url:
+          "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=" +
+          encSl +
+          "&tl=" +
+          MY_CODE +
+          "&q=" +
+          encQ,
+        timeout: HTTP_TIMEOUT_MS,
+        headers: {
+          Accept: "*/*",
+          "User-Agent": DESKTOP_UA,
+        },
+      },
+    ];
+  }
+
+  async function requestTranslateWithFallback(q, sl, httpGet) {
+    const candidates = buildTranslateRequests(q, sl);
+    let lastErr = null;
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        const res = await httpGet(candidates[i]);
+        if (!res || (res.status && res.status >= 400) || !res.body) {
+          lastErr = new Error("Translate HTTP error: " + (res ? res.status : "empty"));
+          continue;
+        }
+        return parseGoogleTranslateResponse(res.body);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error("All translate endpoints failed");
+  }
+
   async function translateBatchExact(lines, sourceLang, httpGet) {
     if (lines.length === 0) return [];
     const sl = sourceLang && !isBurmeseCode(sourceLang) ? String(sourceLang).split(/[-_]/)[0] : "auto";
     const q = lines.join("\n");
-    const reqUrl =
-      "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=" +
-      encodeURIComponent(sl) +
-      "&tl=" +
-      MY_CODE +
-      "&q=" +
-      encodeURIComponent(q);
+    const translated = await requestTranslateWithFallback(q, sl, httpGet);
 
-    const res = await httpGet({
-      url: reqUrl,
-      headers: {
-        Accept: "*/*",
-        Referer: "https://translate.google.com/",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-      },
-    });
-    if (!res || (res.status && res.status >= 400) || !res.body) {
-      throw new Error("Translate HTTP error: " + (res ? res.status : "empty"));
-    }
-
-    const translated = parseGoogleTranslateResponse(res.body);
     if (lines.length === 1) {
       return [translated.replace(/[\r\n]+/g, " ").trim().normalize("NFC")];
     }
@@ -528,46 +708,73 @@
     return left.concat(right);
   }
 
-  async function translateCueTextsToMyanmar(rawTexts, sourceLang, httpGet) {
+  async function translateCueTextsToMyanmar(rawTexts, sourceLang, httpGet, cacheCtx) {
+    const store = cacheCtx && cacheCtx.store ? cacheCtx.store : null;
+    const videoId = cacheCtx && cacheCtx.videoId ? cacheCtx.videoId : null;
+    const diskCached = store && videoId ? loadTransCache(store, videoId) : {};
+
     const uniqueMap = new Map();
-    const uniqueOrder = [];
+    const uncachedOrder = [];
     for (let i = 0; i < rawTexts.length; i++) {
       const normalized = String(rawTexts[i] || "").replace(/[\r\n]+/g, " ").trim();
-      if (!normalized) continue;
-      if (!uniqueMap.has(normalized)) {
+      if (!normalized || uniqueMap.has(normalized)) continue;
+      if (Object.prototype.hasOwnProperty.call(diskCached, normalized) && diskCached[normalized]) {
+        uniqueMap.set(normalized, diskCached[normalized]);
+      } else {
         uniqueMap.set(normalized, "");
-        uniqueOrder.push(normalized);
+        uncachedOrder.push(normalized);
       }
     }
 
-    const batches = [];
-    let current = [];
-    let currentLen = 0;
-    for (let i = 0; i < uniqueOrder.length; i++) {
-      const item = uniqueOrder[i];
-      const encLen = encodeURIComponent(item + "\n").length;
-      if (current.length > 0 && (currentLen + encLen > MAX_BATCH_ENCODED_LEN || current.length >= 25)) {
-        batches.push(current);
-        current = [];
-        currentLen = 0;
+    if (uncachedOrder.length > 0) {
+      const batches = [];
+      let current = [];
+      let currentLen = 0;
+      for (let i = 0; i < uncachedOrder.length; i++) {
+        const item = uncachedOrder[i];
+        const encLen = encodeURIComponent(item + "\n").length;
+        if (current.length > 0 && (currentLen + encLen > MAX_BATCH_ENCODED_LEN || current.length >= MAX_BATCH_LINES)) {
+          batches.push(current);
+          current = [];
+          currentLen = 0;
+        }
+        current.push(item);
+        currentLen += encLen;
       }
-      current.push(item);
-      currentLen += encLen;
-    }
-    if (current.length > 0) batches.push(current);
+      if (current.length > 0) batches.push(current);
 
-    for (let b = 0; b < batches.length; b++) {
-      const batch = batches[b];
-      try {
-        const out = await translateBatchExact(batch, sourceLang, httpGet);
-        for (let k = 0; k < batch.length; k++) {
-          uniqueMap.set(batch[k], out[k] || batch[k]);
+      const newlyTranslated = new Map();
+      const deadlineMs = Date.now() + SCRIPT_DEADLINE_MS;
+      let cursor = 0;
+      const workerCount = Math.min(TRANSLATE_CONCURRENCY, batches.length);
+
+      async function worker() {
+        while (cursor < batches.length) {
+          const idx = cursor++;
+          const batch = batches[idx];
+          if (Date.now() > deadlineMs) {
+            for (let k = 0; k < batch.length; k++) uniqueMap.set(batch[k], batch[k]);
+            continue;
+          }
+          try {
+            const out = await translateBatchExact(batch, sourceLang, httpGet);
+            for (let k = 0; k < batch.length; k++) {
+              const val = out[k] || batch[k];
+              uniqueMap.set(batch[k], val);
+              if (val !== batch[k]) newlyTranslated.set(batch[k], val);
+            }
+          } catch (_err) {
+            for (let k = 0; k < batch.length; k++) uniqueMap.set(batch[k], batch[k]);
+          }
         }
-      } catch (_err) {
-        // Leave source text unchanged for failed batch so captions remain usable
-        for (let k = 0; k < batch.length; k++) {
-          uniqueMap.set(batch[k], batch[k]);
-        }
+      }
+
+      const workers = [];
+      for (let w = 0; w < workerCount; w++) workers.push(worker());
+      await Promise.all(workers);
+
+      if (store && videoId && newlyTranslated.size > 0) {
+        saveTransCache(store, videoId, newlyTranslated);
       }
     }
 
@@ -620,28 +827,40 @@
     const lang = getQueryParam(req.url, "lang");
     const tlang = getQueryParam(req.url, "tlang");
 
-    if (videoId && lang) {
+    if (videoId && lang && !isBurmeseCode(lang)) {
       saveVideoMeta(store, videoId, { lang });
     }
 
     if (isBurmeseCode(lang)) return {};
 
+    let nextUrl = null;
     if (opts.translationMode === "google_only") {
       if (tlang && isBurmeseCode(tlang)) {
         if (videoId) saveVideoMeta(store, videoId, { lang: lang || "", forceGoogle: true });
-        return { url: removeQueryParam(req.url, "tlang") };
-      }
-      if (!tlang && opts.autoMyanmar && lang && videoId) {
+        nextUrl = removeQueryParam(req.url, "tlang");
+      } else if (!tlang && opts.autoMyanmar && lang && videoId) {
         saveVideoMeta(store, videoId, { lang, forceGoogle: true });
       }
-      return {};
+    } else if (!tlang && opts.autoMyanmar && lang) {
+      nextUrl = setQueryParam(req.url, "tlang", MY_CODE);
     }
 
-    if (!tlang && opts.autoMyanmar && lang) {
-      return { url: setQueryParam(req.url, "tlang", MY_CODE) };
+    const effectiveUrl = nextUrl || req.url;
+    const out = {};
+    if (nextUrl && nextUrl !== req.url) out.url = nextUrl;
+
+    if (getQueryParam(effectiveUrl, "tlang") && !getHeaderCI(req.headers, "cookie")) {
+      const cachedCookie = readCachedWebCookies(store);
+      if (cachedCookie) {
+        const hdrs = Object.assign({}, sanitizeRequestHeaders(req.headers), {
+          Cookie: cachedCookie,
+          "User-Agent": DESKTOP_UA,
+        });
+        out.headers = hdrs;
+      }
     }
 
-    return {};
+    return out;
   }
 
   function defaultHttpGet(req) {
@@ -664,14 +883,131 @@
     });
   }
 
-  async function fetchOriginalTimedText(reqUrl, reqHeaders, httpGet) {
-    const origUrl = removeQueryParam(reqUrl, "tlang");
-    const headers = Object.assign({}, stripHeaderCI(reqHeaders, "accept-encoding"), {
+  const REQUIRED_WEB_COOKIES = ["YSC", "VISITOR_INFO1_LIVE", "VISITOR_PRIVACY_METADATA", "__Secure-ROLLOUT_TOKEN"];
+
+  function extractWebCookieHeader(headers) {
+    const rawSetCookie = getHeaderCI(headers, "set-cookie");
+    if (!rawSetCookie) return null;
+    const rawStr = Array.isArray(rawSetCookie) ? rawSetCookie.join(", ") : String(rawSetCookie);
+    const items = rawStr.split(/,(?=\s*[^=;,\s]+=)/);
+    const picked = new Map();
+    let minExpires = Infinity;
+    for (let i = 0; i < items.length; i++) {
+      const pair = items[i].trim().split(";", 1)[0];
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const val = pair.slice(eq + 1).trim();
+      if (REQUIRED_WEB_COOKIES.includes(name) && val) {
+        picked.set(name, pair);
+        const expMatch = /;\s*expires=([^;]+)/i.exec(items[i]);
+        if (expMatch) {
+          const ts = Date.parse(expMatch[1].trim());
+          if (Number.isFinite(ts)) minExpires = Math.min(minExpires, ts);
+        }
+      }
+    }
+    if (picked.size === 0) return null;
+    return {
+      cookie: Array.from(picked.values()).join("; "),
+      expires: Number.isFinite(minExpires) ? minExpires : Date.now() + 6 * 3600 * 1000,
+    };
+  }
+
+  async function fetchWebCookies(store, httpGet) {
+    const cached = readCachedWebCookies(store);
+    if (cached) return cached;
+    try {
+      const swResp = await httpGet({
+        url: "https://www.youtube.com/sw.js",
+        timeout: HTTP_TIMEOUT_MS,
+        headers: {
+          "User-Agent": DESKTOP_UA,
+          Referer: "https://www.youtube.com/",
+          Accept: "*/*",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+      });
+      if (!swResp || (swResp.status && swResp.status >= 400)) return null;
+      const extracted = extractWebCookieHeader(swResp.headers);
+      if (!extracted) return null;
+      try {
+        store.write(JSON.stringify(extracted), COOKIE_CACHE_KEY);
+      } catch (_e) {
+        // Ignore storage write failure
+      }
+      return extracted.cookie;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function isValidTimedTextResponse(url, resp) {
+    if (!resp || (resp.status && resp.status >= 400) || !resp.body) return false;
+    return detectFormat(url, resp.headers, resp.body) !== "html";
+  }
+
+  async function fetchTimedTextSafe(targetUrl, reqHeaders, httpGet, store) {
+    const cleanHeaders = Object.assign(sanitizeRequestHeaders(reqHeaders), {
       [INTERNAL_HEADER]: "1",
     });
-    const resp = await httpGet({ url: origUrl, headers });
-    if (!resp || (resp.status && resp.status >= 400) || !resp.body) return null;
-    return resp;
+    let resp = null;
+    try {
+      resp = await httpGet({ url: targetUrl, timeout: HTTP_TIMEOUT_MS, headers: cleanHeaders });
+    } catch (_err) {
+      resp = null;
+    }
+    if (isValidTimedTextResponse(targetUrl, resp)) return resp;
+
+    const webCookie = await fetchWebCookies(store, httpGet);
+    if (!webCookie) return null;
+    const retryHeaders = Object.assign({}, cleanHeaders, {
+      Cookie: webCookie,
+      "User-Agent": DESKTOP_UA,
+    });
+    try {
+      const retryResp = await httpGet({ url: targetUrl, timeout: HTTP_TIMEOUT_MS, headers: retryHeaders });
+      return isValidTimedTextResponse(targetUrl, retryResp) ? retryResp : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  async function fetchOriginalTimedText(reqUrl, reqHeaders, httpGet, store) {
+    const origUrl = removeQueryParam(reqUrl, "tlang");
+    return fetchTimedTextSafe(origUrl, reqHeaders, httpGet, store);
+  }
+
+  function buildCandidateOrigUrlFromMy(reqUrl, cachedMeta) {
+    if (cachedMeta && cachedMeta.origUrl) {
+      const fmt = getQueryParam(reqUrl, "fmt") || getQueryParam(reqUrl, "format");
+      let url = cachedMeta.origUrl;
+      if (fmt && !getQueryParam(url, "fmt") && !getQueryParam(url, "format")) {
+        const key = getQueryParam(reqUrl, "format") ? "format" : "fmt";
+        url = setQueryParam(url, key, fmt);
+      }
+      return url;
+    }
+    const sparams = (getQueryParam(reqUrl, "sparams") || "").split(",");
+    if (sparams.includes("lang")) return null;
+    const fallbackLang = (cachedMeta && cachedMeta.origLang && !isBurmeseCode(cachedMeta.origLang)) ? cachedMeta.origLang : "en";
+    return setQueryParam(removeQueryParam(reqUrl, "tlang"), "lang", fallbackLang);
+  }
+
+  async function translateAndBuildResponse(parsedOrig, sourceLang, opts, httpGet, store, videoId, origHeaders) {
+    const translated = await translateCueTextsToMyanmar(
+      parsedOrig.cues.map((c) => c.text),
+      sourceLang,
+      httpGet,
+      { store, videoId }
+    );
+    const merged = parsedOrig.cues.map((c, idx) =>
+      Object.assign({}, c, {
+        text: formatDualText(c.text, translated[idx], opts.subtitleMode),
+      })
+    );
+    const serialized = serializeSubtitle(parsedOrig, merged);
+    return serialized ? buildSubtitleResponse(origHeaders, parsedOrig.format, serialized) : {};
   }
 
   async function handleResponse(req, res, rawOpts, deps) {
@@ -686,14 +1022,32 @@
     const lang = getQueryParam(req.url, "lang");
     const tlang = getQueryParam(req.url, "tlang");
     const cachedMeta = getVideoMeta(store, videoId);
-    const sourceLang = lang || (cachedMeta && cachedMeta.lang) || "auto";
+    const sourceLang = (!isBurmeseCode(lang) ? lang : null) || (cachedMeta && !isBurmeseCode(cachedMeta.origLang || cachedMeta.lang) ? (cachedMeta.origLang || cachedMeta.lang) : null) || "auto";
 
-    // Native Burmese captions need only normalization (scroll window/entity hygiene)
+    // Native Burmese track: fetch original track to compose DualSub if not my_only
     if (isBurmeseCode(lang) && !tlang) {
-      const parsed = parseSubtitle(detectFormat(req.url, res.headers, res.body), res.body);
-      if (parsed.cues.length === 0) return {};
-      const out = serializeSubtitle(parsed, parsed.cues);
-      return out ? { body: out } : {};
+      if (!isValidTimedTextResponse(req.url, res)) return {};
+      const myParsed = parseSubtitle(detectFormat(req.url, res.headers, res.body), res.body);
+      if (myParsed.cues.length === 0) return {};
+      if (opts.subtitleMode !== "my_only") {
+        const origCandidateUrl = buildCandidateOrigUrlFromMy(req.url, cachedMeta);
+        if (origCandidateUrl) {
+          const origResp = await fetchTimedTextSafe(origCandidateUrl, req.headers, httpGet, store);
+          if (origResp) {
+            const origParsed = parseSubtitle(detectFormat(origCandidateUrl, origResp.headers, origResp.body), origResp.body);
+            if (origParsed.cues.length > 0) {
+              const merged = alignAndMergeCues(origParsed.cues, myParsed.cues, {
+                subtitleMode: opts.subtitleMode,
+                secondaryIsMyanmar: true,
+              });
+              const serialized = serializeSubtitle(origParsed, merged);
+              if (serialized) return buildSubtitleResponse(res.headers, origParsed.format, serialized);
+            }
+          }
+        }
+      }
+      const out = serializeSubtitle(myParsed, myParsed.cues);
+      return out ? buildSubtitleResponse(res.headers, myParsed.format, out) : {};
     }
 
     const requestedMyanmar = isBurmeseCode(tlang);
@@ -709,28 +1063,20 @@
 
     // Direct translation path when response is already the original track (google_only mode)
     if (!requestedMyanmar && wantsGoogleForOrig) {
-      if ((res.status && res.status >= 400) || !res.body) return {};
-      const parsedOrig = parseSubtitle(detectFormat(req.url, res.headers, res.body), res.body);
+      let origResp = isValidTimedTextResponse(req.url, res) ? res : null;
+      if (!origResp) {
+        origResp = await fetchOriginalTimedText(req.url, req.headers, httpGet, store);
+        if (!origResp) return {};
+      }
+      const parsedOrig = parseSubtitle(detectFormat(req.url, origResp.headers, origResp.body), origResp.body);
       if (parsedOrig.cues.length === 0) return {};
-      const translated = await translateCueTextsToMyanmar(
-        parsedOrig.cues.map((c) => c.text),
-        sourceLang,
-        httpGet
-      );
-      const merged = parsedOrig.cues.map((c, idx) =>
-        Object.assign({}, c, {
-          text: formatDualText(c.text, translated[idx], opts.subtitleMode),
-        })
-      );
-      const serialized = serializeSubtitle(parsedOrig, merged);
-      return serialized ? { body: serialized } : {};
+      return translateAndBuildResponse(parsedOrig, sourceLang, opts, httpGet, store, videoId, res.headers);
     }
 
     // Requested tlang=my path
-    let myParsed =
-      (!res.status || res.status < 400) && res.body
-        ? parseSubtitle(detectFormat(req.url, res.headers, res.body), res.body)
-        : { format: "unknown", cues: [] };
+    let myParsed = isValidTimedTextResponse(req.url, res)
+      ? parseSubtitle(detectFormat(req.url, res.headers, res.body), res.body)
+      : { format: "unknown", cues: [] };
 
     if (opts.translationMode !== "google_only" && myParsed.cues.length > 0) {
       if (opts.subtitleMode === "my_only") {
@@ -738,12 +1084,12 @@
           Object.assign({}, c, { text: String(c.text || "").trim().normalize("NFC") })
         );
         const serialized = serializeSubtitle(myParsed, cleaned);
-        return serialized ? { body: serialized } : {};
+        return serialized ? buildSubtitleResponse(res.headers, myParsed.format, serialized) : {};
       }
-      const origResp = await fetchOriginalTimedText(req.url, req.headers, httpGet);
+      const origResp = await fetchOriginalTimedText(req.url, req.headers, httpGet, store);
       if (!origResp) {
         const serialized = serializeSubtitle(myParsed, myParsed.cues);
-        return serialized ? { body: serialized } : {};
+        return serialized ? buildSubtitleResponse(res.headers, myParsed.format, serialized) : {};
       }
       const origParsed = parseSubtitle(
         detectFormat(removeQueryParam(req.url, "tlang"), origResp.headers, origResp.body),
@@ -751,20 +1097,20 @@
       );
       if (origParsed.cues.length === 0) {
         const serialized = serializeSubtitle(myParsed, myParsed.cues);
-        return serialized ? { body: serialized } : {};
+        return serialized ? buildSubtitleResponse(res.headers, myParsed.format, serialized) : {};
       }
       const merged = alignAndMergeCues(origParsed.cues, myParsed.cues, {
         subtitleMode: opts.subtitleMode,
         secondaryIsMyanmar: true,
       });
       const serialized = serializeSubtitle(origParsed, merged);
-      return serialized ? { body: serialized } : {};
+      return serialized ? buildSubtitleResponse(res.headers, origParsed.format, serialized) : {};
     }
 
-    // Fallback to Google Translate (when YouTube tlang=my fails/empty or google_only)
+    // Fallback to Google Translate (when YouTube tlang=my returns 429/empty or google_only)
     if (opts.translationMode === "youtube_only") return {};
 
-    const origResp = await fetchOriginalTimedText(req.url, req.headers, httpGet);
+    const origResp = await fetchOriginalTimedText(req.url, req.headers, httpGet, store);
     if (!origResp) return {};
     const origParsed = parseSubtitle(
       detectFormat(removeQueryParam(req.url, "tlang"), origResp.headers, origResp.body),
@@ -772,18 +1118,7 @@
     );
     if (origParsed.cues.length === 0) return {};
 
-    const translated = await translateCueTextsToMyanmar(
-      origParsed.cues.map((c) => c.text),
-      sourceLang,
-      httpGet
-    );
-    const merged = origParsed.cues.map((c, idx) =>
-      Object.assign({}, c, {
-        text: formatDualText(c.text, translated[idx], opts.subtitleMode),
-      })
-    );
-    const serialized = serializeSubtitle(origParsed, merged);
-    return serialized ? { body: serialized } : {};
+    return translateAndBuildResponse(origParsed, sourceLang, opts, httpGet, store, videoId, res.headers);
   }
 
   function runLoon() {

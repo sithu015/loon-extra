@@ -12,6 +12,8 @@
   const MY_CODE = "my";
   const MY_LANG_LABEL = "မြန်မာ (Burmese)";
   const MY_TRACK_LABEL = "မြန်မာ (Dual/Auto)";
+  const SUB_CACHE_KEY = "@sithu015.loon_extra.yt_sub_cache";
+  const MAX_SUB_CACHE = 50;
 
   const _decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
   const _encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
@@ -209,6 +211,53 @@
     return stripped + sep + "tlang=" + MY_CODE;
   }
 
+  function extractVideoIdFromUrl(urlStr) {
+    const m = /[?&]v=([^&#]+)/.exec(String(urlStr || ""));
+    if (!m) return null;
+    try {
+      return decodeURIComponent(m[1]);
+    } catch (_e) {
+      return m[1];
+    }
+  }
+
+  function cacheOriginalTrackMeta(tracks) {
+    if (typeof $persistentStore === "undefined" || !Array.isArray(tracks) || tracks.length === 0) return;
+    let nonMy = null;
+    for (let i = 0; i < tracks.length; i++) {
+      const code = String(tracks[i].languageCode || "").toLowerCase();
+      if (code && code.split(/[-_]/)[0] !== MY_CODE && tracks[i].baseUrl) {
+        if (code === "en") {
+          nonMy = tracks[i];
+          break;
+        }
+        if (!nonMy) nonMy = tracks[i];
+      }
+    }
+    if (!nonMy || !nonMy.baseUrl) return;
+    const videoId = extractVideoIdFromUrl(nonMy.baseUrl);
+    if (!videoId) return;
+    try {
+      const raw = $persistentStore.read(SUB_CACHE_KEY);
+      const cache = raw ? JSON.parse(raw) : {};
+      const safe = cache && typeof cache === "object" && !Array.isArray(cache) ? cache : {};
+      const prev = safe[videoId] && typeof safe[videoId] === "object" ? safe[videoId] : {};
+      delete safe[videoId];
+      safe[videoId] = Object.assign({}, prev, {
+        origLang: nonMy.languageCode,
+        origUrl: nonMy.baseUrl,
+        ts: Date.now(),
+      });
+      const keys = Object.keys(safe);
+      if (keys.length > MAX_SUB_CACHE) {
+        for (let i = 0; i < keys.length - MAX_SUB_CACHE; i++) delete safe[keys[i]];
+      }
+      $persistentStore.write(JSON.stringify(safe), SUB_CACHE_KEY);
+    } catch (_e) {
+      // Ignore storage errors cleanly
+    }
+  }
+
   function pickBaseTrackIndex(tracks) {
     let enFallback = -1;
     for (let i = 0; i < tracks.length; i++) {
@@ -247,6 +296,7 @@
     let changed = false;
 
     if (Array.isArray(renderer.captionTracks) && renderer.captionTracks.length > 0) {
+      cacheOriginalTrackMeta(renderer.captionTracks);
       for (let i = 0; i < renderer.captionTracks.length; i++) {
         if (renderer.captionTracks[i].isTranslatable !== true) {
           renderer.captionTracks[i].isTranslatable = true;
@@ -409,8 +459,8 @@
       }
     }
     if (!indices.includes(targetIndex)) indices.push(targetIndex);
-    for (let i = 0; i < indices.length; i++) {
-      out.push(varintField(2, indices[i]));
+    if (indices.length > 0) {
+      out.push(bytesField(2, concatBytes(indices.map((idx) => writeVarint(idx)))));
     }
     let patched = upsertField(out, varintField(3, targetIndex));
     patched = upsertField(patched, varintField(5, 2));
@@ -443,6 +493,9 @@
     }
 
     let myIdx = -1;
+    if (tracks.length > 0) {
+      cacheOriginalTrackMeta(tracks.map((t) => t.meta));
+    }
     if (opts.autoMyanmar && tracks.length > 0) {
       myIdx = tracks.findIndex((t) => String(t.meta.languageCode || "").toLowerCase() === MY_CODE);
       if (myIdx === -1) {
